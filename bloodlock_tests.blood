@@ -1,0 +1,314 @@
+namespace bloodlock
+
+// Tests for Bloodlock v0. Every fixture in this file is a
+// published test value: the capability and entropy fixtures
+// guard no account, and the transaction fixtures are the same
+// xrpl-py-built Payments that drive Blood Covenant's own suite.
+// The live receipts stand in the repo's README and in the
+// book's Bloodlock record, not in these tests.
+
+// The capability fixture: bytes 00..1f. A test value, printed
+// here on purpose. The live capability is generated in the lab
+// and never enters this repo.
+priv fn cap_fixture() -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < 32 {
+        v.push(i.to_u8())
+        i = i + 1
+    }
+    v
+}
+
+priv fn cap_wrong() -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < 32 {
+        v.push((255 - i).to_u8())
+        i = i + 1
+    }
+    v
+}
+
+// The entropy fixture: bytes a0..af. Derives a throwaway
+// address through the shared package; guards nothing.
+priv fn entropy_fixture() -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < 16 {
+        v.push((160 + i).to_u8())
+        i = i + 1
+    }
+    v
+}
+
+priv fn nonce_fixture() -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < 12 {
+        v.push((i * 7).to_u8())
+        i = i + 1
+    }
+    v
+}
+
+// The unsigned Payment fixture, shared with Blood Covenant's
+// suite: native amount, sequence and fee standing, no signature.
+priv fn pay() -> str {
+    "1200002400000007201B0000139C6140000000000001F468400000000000000C73008114A8683DC013F856ACCDD629E0730E9FBB707D0D1B8314629CCC144AC8464561F11D8870A57DC376A0D191"
+}
+
+// A second well-formed blob, a TrustSet: any ticket bound to
+// the Payment must refuse it on the digest.
+priv fn other_tx() -> str {
+    "120014240000000763D5438D7EA4C680000000000000000000000000005553440000000000629CCC144AC8464561F11D8870A57DC376A0D19168400000000000000C73008114A8683DC013F856ACCDD629E0730E9FBB707D0D1B"
+}
+
+priv fn empty_bytes() -> Vec<u8> { [] }
+
+priv fn empty_fields() -> Vec<xrpl.Field> { [] }
+
+priv fn lock_fixture() -> Blob {
+    let entropy = entropy_fixture()
+    let address = xrpl.ed25519_address_from_entropy(entropy)
+    let key = match seed_key(cap_fixture(), nonce_fixture()) {
+        Option.Some(k) => k,
+        Option.None => [],
+    }
+    let sealed = match seal_entropy(key, nonce_fixture(), str_bytes(address), entropy) {
+        Option.Some(s) => s,
+        Option.None => [],
+    }
+    Blob { address: address, nonce: nonce_fixture(), sealed: sealed }
+}
+
+test "the lock seals and the right capability opens it" {
+    let blob = lock_fixture()
+    assert blob.sealed.len() == 32
+    match unlock(blob, cap_fixture()) {
+        Option.Some(ent) => assert ent == entropy_fixture(),
+        Option.None => assert false,
+    }
+}
+
+test "a wrong capability opens nothing" {
+    let blob = lock_fixture()
+    match unlock(blob, cap_wrong()) {
+        Option.Some(_) => assert false,
+        Option.None => assert true,
+    }
+}
+
+test "one flipped bit in the sealed body opens nothing" {
+    let blob = lock_fixture()
+    let tampered: Vec<u8> = []
+    let i: u64 = 0
+    while i < blob.sealed.len() {
+        if i == 3 {
+            tampered.push(blob.sealed[i] ^ 1u8)
+        } else {
+            tampered.push(blob.sealed[i])
+        }
+        i = i + 1
+    }
+    let evil = Blob { address: blob.address.clone(), nonce: blob.nonce.clone(), sealed: tampered }
+    match unlock(evil, cap_fixture()) {
+        Option.Some(_) => assert false,
+        Option.None => assert true,
+    }
+}
+
+test "the blob file renders and parses back whole" {
+    let blob = lock_fixture()
+    let text = render_blob(blob.address, blob.nonce, blob.sealed)
+    match parse_blob(text) {
+        Option.Some(back) => {
+            assert back.address == blob.address
+            assert back.nonce == blob.nonce
+            assert back.sealed == blob.sealed
+        }
+        Option.None => assert false,
+    }
+}
+
+test "a ticket verifies for its own transaction and moment" {
+    let tx = blood_oath.unhex(pay())
+    let digest = hex_of(blood_oath.digest_of(tx))
+    let ticket = match mint_ticket(cap_fixture(), digest, 7, 2000000000) {
+        Option.Some(t) => t,
+        Option.None => {
+            assert false
+            Ticket { digest: "", challenge: "", expiry: 0, approver: "", mac: "" }
+        }
+    }
+    assert ticket.challenge.len() == 32
+    assert verify_ticket(cap_fixture(), ticket, tx, 1900000000) == "ok"
+}
+
+test "a ticket presented with another transaction refuses on the digest" {
+    let tx = blood_oath.unhex(pay())
+    let digest = hex_of(blood_oath.digest_of(tx))
+    let ticket = match mint_ticket(cap_fixture(), digest, 8, 2000000000) {
+        Option.Some(t) => t,
+        Option.None => {
+            assert false
+            Ticket { digest: "", challenge: "", expiry: 0, approver: "", mac: "" }
+        }
+    }
+    let other = blood_oath.unhex(other_tx())
+    assert verify_ticket(cap_fixture(), ticket, other, 1900000000) == "ticket_digest"
+}
+
+test "an expired ticket refuses, and a foreign MAC refuses first" {
+    let tx = blood_oath.unhex(pay())
+    let digest = hex_of(blood_oath.digest_of(tx))
+    let ticket = match mint_ticket(cap_fixture(), digest, 9, 2000000000) {
+        Option.Some(t) => t,
+        Option.None => {
+            assert false
+            Ticket { digest: "", challenge: "", expiry: 0, approver: "", mac: "" }
+        }
+    }
+    assert verify_ticket(cap_fixture(), ticket, tx, 2000000001) == "ticket_expired"
+    assert verify_ticket(cap_wrong(), ticket, tx, 1900000000) == "ticket_mac"
+}
+
+test "two issues never share a challenge" {
+    let tx = blood_oath.unhex(pay())
+    let digest = hex_of(blood_oath.digest_of(tx))
+    let a = mint_ticket(cap_fixture(), digest, 10, 2000000000)
+    let b = mint_ticket(cap_fixture(), digest, 11, 2000000000)
+    match (a, b) {
+        (Option.Some(ta), Option.Some(tb)) => assert ta.challenge != tb.challenge,
+        _ => assert false,
+    }
+}
+
+test "the ticket file renders and parses back whole" {
+    let tx = blood_oath.unhex(pay())
+    let digest = hex_of(blood_oath.digest_of(tx))
+    let ticket = match mint_ticket(cap_fixture(), digest, 12, 2000000000) {
+        Option.Some(t) => t,
+        Option.None => {
+            assert false
+            Ticket { digest: "", challenge: "", expiry: 0, approver: "", mac: "" }
+        }
+    }
+    match parse_ticket(render_ticket(ticket)) {
+        Option.Some(back) => {
+            assert back.digest == ticket.digest
+            assert back.challenge == ticket.challenge
+            assert back.expiry == ticket.expiry
+            assert back.mac == ticket.mac
+        }
+        Option.None => assert false,
+    }
+}
+
+// The same Payment in lower-case hex. Ward's strict profile
+// treats upper-case hex text as non-canonical and blocks it;
+// the package's own hex writer emits lower case, so the live
+// flow stands in the canonical form this call exercises.
+priv fn pay_lower() -> str {
+    "1200002400000007201b0000139c6140000000000001f468400000000000000c73008114a8683dc013f856accdd629e0730e9fbb707d0d1b8314629ccc144ac8464561f11d8870a57dc376a0d191"
+}
+
+test "ward strict clears the fixture and covenant judges it within a true mandate" {
+    let (ward_line, ward_code) = blood_ward.evaluate_strict(pay_lower(), [])
+    assert ward_code == 0
+    let fields = match xrpl.decode_blob(blood_oath.unhex(pay())) {
+        Option.Some(fs) => fs,
+        Option.None => {
+            assert false
+            empty_fields()
+        }
+    }
+    let dest = match xrpl.find_field(fields, 8, 3) {
+        Option.Some(f) => match xrpl.field_account(f) {
+            Option.Some(a) => a,
+            Option.None => "",
+        },
+        Option.None => "",
+    }
+    assert dest.len() > 0
+    let policy = "allow_type Payment\nrequire_unsigned\nallow_destination ${dest}\nmax_amount_drops 5000000\nmax_fee_drops 100000\n"
+    let (_line, code) = blood_covenant.run(policy, pay())
+    assert code == 0
+    let tight = "allow_type Payment\nrequire_unsigned\nallow_destination ${dest}\nmax_amount_drops 1\n"
+    let (_l2, code2) = blood_covenant.run(tight, pay())
+    assert code2 == 1
+    let wrong_dest = "allow_type Payment\nrequire_unsigned\nallow_destination rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh\nmax_amount_drops 5000000\n"
+    let (_l3, code3) = blood_covenant.run(wrong_dest, pay())
+    assert code3 == 1
+    assert ward_line.len() > 0
+}
+
+test "sign_blob signs the fixture into a single-signed blob" {
+    let entropy = entropy_fixture()
+    let tx = blood_oath.unhex(pay())
+    let signed = match sign_blob(entropy, tx) {
+        Option.Some(s) => s,
+        Option.None => {
+            assert false
+            empty_bytes()
+        }
+    }
+    assert xrpl.signature_state_blob(signed) == "single_signed"
+    let fields = match xrpl.decode_blob(signed) {
+        Option.Some(fs) => fs,
+        Option.None => {
+            assert false
+            empty_fields()
+        }
+    }
+    match xrpl.find_field(fields, 7, 4) {
+        Option.Some(f) => assert f.raw.len() == 64,
+        Option.None => assert false,
+    }
+    match xrpl.find_field(fields, 7, 3) {
+        Option.Some(f) => assert f.raw == xrpl.ed25519_signing_key(entropy_fixture()),
+        Option.None => assert false,
+    }
+}
+
+test "sign_blob emits the fields in canonical order" {
+    // A signature field standing out of order yields a blob
+    // whose hash is not the network's hash of it: the first
+    // live run caught exactly that, and this test keeps the
+    // catch. Canonical order is non-decreasing by type code,
+    // then by field code, across the top-level fields.
+    let entropy = entropy_fixture()
+    let tx = blood_oath.unhex(pay())
+    let signed = match sign_blob(entropy, tx) {
+        Option.Some(s) => s,
+        Option.None => {
+            assert false
+            empty_bytes()
+        }
+    }
+    let fields = match xrpl.decode_blob(signed) {
+        Option.Some(fs) => fs,
+        Option.None => {
+            assert false
+            empty_fields()
+        }
+    }
+    // The unsigned fixture carries 8 fields; the signed form
+    // carries 9: the signature stands added, nothing dropped.
+    assert fields.len() == 9
+    let i: u64 = 1
+    while i < fields.len() {
+        let prev = fields[i - 1]
+        let cur = fields[i]
+        assert cur.type_code > prev.type_code
+            || (cur.type_code == prev.type_code && cur.field_code >= prev.field_code)
+        i = i + 1
+    }
+}
+
+test "the daily sum counts only today's lines" {
+    let text = "20454 100\n20454 250\n20453 9999\n"
+    assert spent_today(text, 20454) == 350
+    assert spent_today(text, 20453) == 9999
+    assert spent_today("", 20454) == 0
+}

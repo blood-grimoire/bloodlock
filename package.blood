@@ -1,0 +1,21 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// `bloodlock`: judge-held, mandate-gated, one-shot key custody
+/// for Blood agents. Infrastructure, not a spell.
+///
+/// LAB-GRADE ONLY. This prototype makes no constant-time claim
+/// of its own and rests on Blood std crypto, which is unaudited.
+/// No real key goes near this package. Throwaway testnet keys
+/// only. See README.md for the design and the lab law.
+Package {
+    name: "bloodlock"
+    version: "0.1.0"
+    entry: "bloodlock.main"
+    deps: [
+        Dep { name: "xrpl", source: .Path { path: "../blood-xrpl" }, caps: [] }
+        Dep { name: "blood-ward", source: .Path { path: "../blood-ward" }, caps: [] }
+        Dep { name: "blood-covenant", source: .Path { path: "../blood-covenant" }, caps: [] }
+        Dep { name: "blood-oath", source: .Path { path: "../blood-oath" }, caps: [] }
+    ]
+}

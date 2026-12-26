@@ -1,0 +1,862 @@
+namespace bloodlock
+
+// Bloodlock v0 — judge-held, mandate-gated, one-shot key custody
+// for Blood agents.
+//
+// The design, in one breath. An agent's signing key sleeps as an
+// encrypted blob the agent may hold but cannot open. The
+// decryption capability — a 32-byte secret whose possession is
+// the lock's whole authority — lives only with the JUDGE, a
+// separate component. The judge exposes one gated operation:
+// given an unsigned transaction and a release ticket, it checks
+// the blob under Ward's strict profile, judges the transaction
+// against a written mandate under Covenant's semantics plus a
+// daily cap the judge keeps itself, verifies the ticket binds
+// this exact transaction digest under a fresh challenge and an
+// unexpired time, and only then decrypts in its own space, signs
+// exactly that digest, burns the ticket, and returns the signed
+// blob alone. Every other path refuses and signs nothing.
+//
+// The construction, named plainly. The blob is the account's
+// 16-byte seed entropy sealed with ChaCha20-Poly1305 (RFC 8439)
+// from Blood's std crypto, under a key derived from the
+// capability by HKDF-SHA256 (RFC 5869) with the blob's nonce as
+// the extract salt and the account's classic address as the
+// associated data. Blood std crypto is UNAUDITED. This prototype
+// proves a mechanism with a throwaway testnet key. It qualifies
+// nothing for real value.
+//
+// Commands:
+//   bloodlock lock <seed-file> <capability-file> <blob-out> <nonce-hex>
+//   bloodlock unlock-try <blob-file> <capability-file>
+//   bloodlock prepare <account> <destination> <amount-drops>
+//                     <sequence> <fee-drops> <ledger-index> <tx-out>
+//   bloodlock issue <judge-dir> <tx-file> <ttl-secs> <ticket-out>
+//   bloodlock sign <judge-dir> <blob-file> <tx-file> <ticket-file> <signed-out>
+//
+// The judge directory holds: capability.txt (the capability,
+// hex, mode 600, judge-only), policy.txt (the mandate, in Blood
+// Covenant's policy format), judge.conf (account + daily cap),
+// and the judge's own state: counter.txt, issued.txt,
+// burned.txt, spend.txt. The agent side holds the blob, the
+// address, and prepare. The agent side never holds the
+// capability.
+
+// ---------------------------------------------------------------------
+// Small helpers.
+// ---------------------------------------------------------------------
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(s.byte(i))
+        i = i + 1
+    }
+    out
+}
+
+priv fn hex_of(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+// Hex input is accepted only in the shape Blood Oath checks:
+// even length, hex digits only. Decoding is Blood Oath's.
+priv fn unhex_checked(s: str) -> Option<Vec<u8>> {
+    if !blood_oath.hex_ok(s) { return Option<Vec<u8>>.None }
+    Option<Vec<u8>>.Some(blood_oath.unhex(s))
+}
+
+priv fn arr32(v: Vec<u8>) -> Option<[u8; 32]> {
+    if v.len() != 32 { return Option<[u8; 32]>.None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = v[i]
+        i = i + 1
+    }
+    Option<[u8; 32]>.Some(out)
+}
+
+priv fn arr12(v: Vec<u8>) -> Option<[u8; 12]> {
+    if v.len() != 12 { return Option<[u8; 12]>.None }
+    let out: [u8; 12] = [0u8; 12]
+    let i: u64 = 0
+    while i < 12 {
+        out[i] = v[i]
+        i = i + 1
+    }
+    Option<[u8; 12]>.Some(out)
+}
+
+priv fn bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Finds the first occurrence of needle in hay, or hay.len().
+priv fn find_or_end(hay: str, needle: str) -> u64 {
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle { return i }
+        i = i + 1
+    }
+    hay.len()
+}
+
+// Reads one "key value" or "key=value" setting from a line set.
+// Returns the trimmed value, or "" when the key stands absent.
+priv fn setting(lines: Vec<str>, key: str) -> str {
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with(key) {
+            let rest = line[key.len()..line.len()].trim()
+            if rest.starts_with("=") {
+                return rest[1..rest.len()].trim()
+            }
+            return rest
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_or_empty(path: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !file_exists(path) { return "" }
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn write_text(path: str, text: str) -> ()
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+// Appends one line to a state file, creating it when absent.
+// State files are tiny; the judge reads, extends, and rewrites.
+priv fn append_line(path: str, line: str) -> ()
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let old = read_or_empty(path)?
+    let next = if old.len() > 0 && !old.ends_with("\n") {
+        "${old}\n${line}\n"
+    } else {
+        "${old}${line}\n"
+    }
+    write_text(path, next)?
+}
+
+priv fn line_present(text: str, needle: str) -> bool {
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].trim() == needle { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000000
+}
+
+// The judge's day key: whole days since the epoch, UTC by
+// construction. The daily cap sums spend lines under this key.
+priv fn day_key() -> i64 needs { std.sys.Clock } {
+    now_secs() / 86400
+}
+
+// ---------------------------------------------------------------------
+// The lock's cryptography. HKDF-SHA256 key derivation and
+// ChaCha20-Poly1305 sealing, both from Blood std crypto.
+// UNAUDITED. Named here so no reader mistakes the construction.
+// ---------------------------------------------------------------------
+
+// Derives a 32-byte key from the capability. The salt and the
+// info string separate the lock's keys by purpose: the seed key
+// takes the blob nonce as its salt; the ticket MAC key takes a
+// fixed salt. One capability, two fenced keys.
+priv fn derive_key(capability: Vec<u8>, salt: Vec<u8>, info: str) -> Option<Vec<u8>> {
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(salt, capability)
+    let okm: Vec<u8> = []
+    let got: bool = try {
+        okm = std.crypto.hkdf_sha256_expand(prk, info, 32)?
+        true
+    } catch { std.crypto.HkdfError.OutputTooLong => false }
+    if !got || okm.len() != 32 { return Option<Vec<u8>>.None }
+    Option<Vec<u8>>.Some(okm)
+}
+
+priv fn seed_key(capability: Vec<u8>, nonce: Vec<u8>) -> Option<Vec<u8>> {
+    derive_key(capability, nonce, "bloodlock-v0 seed key")
+}
+
+priv fn mac_key(capability: Vec<u8>) -> Option<Vec<u8>> {
+    derive_key(capability, str_bytes("bloodlock-v0 ticket salt"), "bloodlock-v0 ticket mac")
+}
+
+// Seals the seed entropy. The blob body is nonce || ciphertext
+// || tag, carried as hex in the blob file.
+priv fn seal_entropy(key: Vec<u8>, nonce: Vec<u8>, aad: Vec<u8>, plain: Vec<u8>) -> Option<Vec<u8>> {
+    let k = match arr32(key) {
+        Option.Some(v) => v,
+        Option.None => return Option<Vec<u8>>.None,
+    }
+    let n = match arr12(nonce) {
+        Option.Some(v) => v,
+        Option.None => return Option<Vec<u8>>.None,
+    }
+    let out = std.bytes.Bytes.new()
+    let ok: bool = try {
+        std.crypto.chacha20_poly1305_seal(k, n, aad, plain, mut out)?
+        true
+    } catch { std.crypto.AeadSealError.InputTooLong => false }
+    if !ok { return Option<Vec<u8>>.None }
+    let sealed: Vec<u8> = []
+    let view = out.view_of()
+    let i: u64 = 0
+    while i < view.len() {
+        sealed.push(view[i])
+        i = i + 1
+    }
+    Option<Vec<u8>>.Some(sealed)
+}
+
+// Opens a sealed body. A wrong capability, a wrong address, or
+// one flipped bit all land on the same refusal: the tag check
+// fails and no plaintext leaves this function.
+priv fn open_entropy(key: Vec<u8>, nonce: Vec<u8>, aad: Vec<u8>, sealed: Vec<u8>) -> Option<Vec<u8>> {
+    let k = match arr32(key) {
+        Option.Some(v) => v,
+        Option.None => return Option<Vec<u8>>.None,
+    }
+    let n = match arr12(nonce) {
+        Option.Some(v) => v,
+        Option.None => return Option<Vec<u8>>.None,
+    }
+    let out = std.bytes.Bytes.new()
+    let ok: bool = try {
+        std.crypto.chacha20_poly1305_open(k, n, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag => false,
+        std.crypto.AeadOpenError.InputTooLong => false,
+    }
+    if !ok { return Option<Vec<u8>>.None }
+    let plain: Vec<u8> = []
+    let view = out.view_of()
+    let i: u64 = 0
+    while i < view.len() {
+        plain.push(view[i])
+        i = i + 1
+    }
+    Option<Vec<u8>>.Some(plain)
+}
+
+// ---------------------------------------------------------------------
+// The blob file. Text, four lines: the mark, the account address
+// (also the seal's associated data), the nonce, the sealed body.
+// The blob is safe to hold. It is not safe to call a key store:
+// without the capability it is 32 sealed bytes and a nonce.
+// ---------------------------------------------------------------------
+
+pub struct Blob {
+    pub address: str
+    pub nonce: Vec<u8>
+    pub sealed: Vec<u8>
+}
+
+pub fn parse_blob(text: str) -> Option<Blob> {
+    let lines = text.lines()
+    if lines.len() < 4 { return Option<Blob>.None }
+    if lines[0].trim() != "BLOODLOCK0" { return Option<Blob>.None }
+    let address = setting(lines, "address")
+    let nonce = match unhex_checked(setting(lines, "nonce")) {
+        Option.Some(v) => v,
+        Option.None => return Option<Blob>.None,
+    }
+    let sealed = match unhex_checked(setting(lines, "sealed")) {
+        Option.Some(v) => v,
+        Option.None => return Option<Blob>.None,
+    }
+    if address.len() == 0 || nonce.len() != 12 || sealed.len() != 32 {
+        return Option<Blob>.None
+    }
+    Option<Blob>.Some(Blob { address: address, nonce: nonce, sealed: sealed })
+}
+
+pub fn render_blob(address: str, nonce: Vec<u8>, sealed: Vec<u8>) -> str {
+    "BLOODLOCK0\naddress ${address}\nnonce ${hex_of(nonce)}\nsealed ${hex_of(sealed)}\n"
+}
+
+// The one decryption the whole design turns on: capability in,
+// entropy out, or nothing. The agent side can call this shape
+// only with a capability it does not hold.
+pub fn unlock(blob: Blob, capability: Vec<u8>) -> Option<Vec<u8>> {
+    let key = match seed_key(capability, blob.nonce) {
+        Option.Some(k) => k,
+        Option.None => return Option<Vec<u8>>.None,
+    }
+    open_entropy(key, blob.nonce, str_bytes(blob.address), blob.sealed)
+}
+
+// ---------------------------------------------------------------------
+// The release ticket, in the BG-12 shape. A ticket binds: the
+// exact unsigned transaction digest (Blood Oath's binding over
+// the blob), a fresh judge-minted challenge, an expiry, and the
+// approver's name. A MAC under a capability-derived key keeps
+// the ticket judge-issued: the agent can carry a ticket, and
+// cannot mint one. Verification returns "ok" or the refusal
+// reason, so the judge's sign path and the tests read the same
+// verdicts.
+// ---------------------------------------------------------------------
+
+pub struct Ticket {
+    pub digest: str
+    pub challenge: str
+    pub expiry: i64
+    pub approver: str
+    pub mac: str
+}
+
+priv fn ticket_body(digest: str, challenge: str, expiry: i64, approver: str) -> str {
+    "BLOODLOCK-TICKET0\ndigest ${digest}\nchallenge ${challenge}\nexpiry ${expiry}\napprover ${approver}"
+}
+
+pub fn render_ticket(t: Ticket) -> str {
+    "${ticket_body(t.digest, t.challenge, t.expiry, t.approver)}\nmac ${t.mac}\n"
+}
+
+pub fn parse_ticket(text: str) -> Option<Ticket> {
+    let lines = text.lines()
+    if lines.len() < 6 { return Option<Ticket>.None }
+    if lines[0].trim() != "BLOODLOCK-TICKET0" { return Option<Ticket>.None }
+    let digest = setting(lines, "digest")
+    let challenge = setting(lines, "challenge")
+    let expiry_text = setting(lines, "expiry")
+    let approver = setting(lines, "approver")
+    let mac = setting(lines, "mac")
+    let expiry = match blood_covenant.parse_u64_strict(expiry_text) {
+        Option.Some(v) => v.to_i64(),
+        Option.None => return Option<Ticket>.None,
+    }
+    if digest.len() != 64 || challenge.len() != 32 || mac.len() != 64 {
+        return Option<Ticket>.None
+    }
+    if !blood_oath.hex_ok(digest) || !blood_oath.hex_ok(challenge) || !blood_oath.hex_ok(mac) {
+        return Option<Ticket>.None
+    }
+    Option<Ticket>.Some(Ticket {
+        digest: digest, challenge: challenge, expiry: expiry,
+        approver: approver, mac: mac,
+    })
+}
+
+// Mints a ticket. The challenge is an HMAC over the judge's
+// counter and the transaction digest under the MAC key: fresh
+// per issue, unpredictable without the capability, and never
+// repeated while the counter stands.
+pub fn mint_ticket(capability: Vec<u8>, digest_hex: str, counter: u64, expiry: i64) -> Option<Ticket> {
+    let key = match mac_key(capability) {
+        Option.Some(k) => k,
+        Option.None => return Option<Ticket>.None,
+    }
+    let key32 = match arr32(key) {
+        Option.Some(v) => v,
+        Option.None => return Option<Ticket>.None,
+    }
+    let approver = "bloodlock-judge-v0"
+    let chal_full: [u8; 32] = std.crypto.hmac_sha256(key32, str_bytes("challenge:${counter}:${digest_hex}"))
+    let chal: Vec<u8> = []
+    let i: u64 = 0
+    while i < 16 {
+        chal.push(chal_full[i])
+        i = i + 1
+    }
+    let challenge = hex_of(chal)
+    let body = ticket_body(digest_hex, challenge, expiry, approver)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key32, str_bytes(body))
+    Option<Ticket>.Some(Ticket {
+        digest: digest_hex.clone(), challenge: challenge, expiry: expiry,
+        approver: approver, mac: hex_of(mac),
+    })
+}
+
+// Verifies a ticket against the transaction it is presented
+// with. Checks run in the brief's order of consequence: the MAC
+// (the ticket is the judge's own), the digest (this exact
+// transaction), the expiry (the moment still stands). Challenge
+// freshness — issued, unburned — is judge state, checked by the
+// sign path against the judge's files. Returns "ok" or the
+// refusal reason.
+pub fn verify_ticket(capability: Vec<u8>, t: Ticket, tx: Vec<u8>, now: i64) -> str {
+    let key = match mac_key(capability) {
+        Option.Some(k) => k,
+        Option.None => return "ticket_mac",
+    }
+    let mac_bytes = match unhex_checked(t.mac) {
+        Option.Some(v) => v,
+        Option.None => return "ticket_mac",
+    }
+    let body = ticket_body(t.digest, t.challenge, t.expiry, t.approver)
+    if !std.crypto.hmac_sha256_verify(key, str_bytes(body), mac_bytes) {
+        return "ticket_mac"
+    }
+    if t.digest != hex_of(blood_oath.digest_of(tx)) { return "ticket_digest" }
+    if t.expiry <= now { return "ticket_expired" }
+    "ok"
+}
+
+// ---------------------------------------------------------------------
+// Signing. The judge signs the agent-prepared blob with the
+// unlocked entropy, through the shared package only: the signing
+// payload is the STX prefix over the signing fields, the
+// signature is the package's Ed25519 wire, and the signed blob
+// is the package's canonical re-encode. No protocol code stands
+// copied in this file.
+// ---------------------------------------------------------------------
+
+// Inserts a field at its canonical position: the first slot
+// whose (type code, field code) stands greater. Canonical
+// order is the wire's law — a signature field appended at the
+// end produces a blob the network must repair before hashing,
+// and the repaired hash is not the hash of the bytes in hand.
+priv fn insert_canonical(fields: Vec<xrpl.Field>, newf: xrpl.Field) -> Vec<xrpl.Field> {
+    let out: Vec<xrpl.Field> = []
+    let placed: bool = false
+    for f in fields {
+        if !placed && (f.type_code > newf.type_code
+            || (f.type_code == newf.type_code && f.field_code > newf.field_code)) {
+            out.push(newf.clone())
+            placed = true
+        }
+        out.push(f.clone())
+    }
+    if !placed { out.push(newf.clone()) }
+    out
+}
+
+pub fn sign_blob(entropy: Vec<u8>, tx: Vec<u8>) -> Option<Vec<u8>> {
+    let fields = match xrpl.decode_blob(tx) {
+        Option.Some(fs) => fs,
+        Option.None => return Option<Vec<u8>>.None,
+    }
+    let spk: Vec<u8> = xrpl.ed25519_signing_key(entropy)
+    // The signing form: signing fields only, with the signer's
+    // key standing in the SigningPubKey field, present or added.
+    let sfields: Vec<xrpl.Field> = []
+    let have_spk: bool = false
+    for f in fields {
+        if f.type_code == 7 && f.field_code == 3 {
+            have_spk = true
+            sfields.push(xrpl.Field { type_code: 7, field_code: 3, raw: spk.clone(), children: [] })
+        } else if xrpl.field_is_signing_p(xrpl.Profile.XRPL, f.type_code, f.field_code) {
+            sfields.push(f.clone())
+        }
+    }
+    if !have_spk {
+        let grown = insert_canonical(sfields, xrpl.Field { type_code: 7, field_code: 3, raw: spk.clone(), children: [] })
+        sfields = grown
+    }
+    let payload: Vec<u8> = [0x53u8, 0x54u8, 0x58u8, 0x00u8]
+    for b in xrpl.encode_fields_p(xrpl.Profile.XRPL, sfields) { payload.push(b) }
+    let sig: Vec<u8> = xrpl.ed25519_sign_bytes(entropy, payload)
+    // The signed form: the original fields, the key standing,
+    // the signature attached, canonically re-encoded.
+    let out_fields: Vec<xrpl.Field> = []
+    let have_sig: bool = false
+    for f in fields {
+        if f.type_code == 7 && f.field_code == 3 {
+            out_fields.push(xrpl.Field { type_code: 7, field_code: 3, raw: spk.clone(), children: [] })
+        } else if f.type_code == 7 && f.field_code == 4 {
+            have_sig = true
+            out_fields.push(xrpl.Field { type_code: 7, field_code: 4, raw: sig.clone(), children: [] })
+        } else {
+            out_fields.push(f.clone())
+        }
+    }
+    if !have_sig {
+        let grown = insert_canonical(out_fields, xrpl.Field { type_code: 7, field_code: 4, raw: sig, children: [] })
+        out_fields = grown
+    }
+    Option<Vec<u8>>.Some(xrpl.reencode_fields(out_fields))
+}
+
+// The native amount of a decoded transaction, in drops. None
+// for an IOU amount or a missing field: the mandate speaks
+// native drops only.
+priv fn tx_amount_drops(fields: Vec<xrpl.Field>) -> Option<u64> {
+    match xrpl.find_field(fields, 6, 1) {
+        Option.Some(f) => {
+            match xrpl.field_amount(f) {
+                Option.Some(av) => {
+                    if av.native { Option<u64>.Some(av.drops) } else { Option<u64>.None }
+                }
+                Option.None => Option<u64>.None,
+            }
+        }
+        Option.None => Option<u64>.None,
+    }
+}
+
+priv fn tx_account(fields: Vec<xrpl.Field>) -> Option<str> {
+    match xrpl.find_field(fields, 8, 1) {
+        Option.Some(f) => xrpl.field_account(f),
+        Option.None => Option<str>.None,
+    }
+}
+
+// The judge's daily sum: spend lines under today's day key.
+priv fn spent_today(spend_text: str, today: i64) -> u64 {
+    let total: u64 = 0
+    let lines = spend_text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 {
+            let sp = find_or_end(line, " ")
+            if sp < line.len() {
+                let day = match blood_covenant.parse_u64_strict(line[0..sp]) {
+                    Option.Some(v) => v.to_i64(),
+                    Option.None => -1,
+                }
+                if day == today {
+                    match blood_covenant.parse_u64_strict(line[sp + 1..line.len()].trim()) {
+                        Option.Some(v) => total = total + v,
+                        Option.None => {}
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    total
+}
+
+// ---------------------------------------------------------------------
+// The agent-side commands: lock (setup), unlock-try (the proof
+// surface), prepare (the agent's own tooling).
+// ---------------------------------------------------------------------
+
+priv fn cmd_lock(args: Vec<str>) -> (str, u8)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let seed_text = read_or_empty(args[1])?
+    let cap_text = read_or_empty(args[2])?
+    let capability = match unhex_checked(cap_text.trim()) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_ERROR capability_shape", 2),
+    }
+    if capability.len() != 32 { return ("BLOODLOCK_ERROR capability_shape", 2) }
+    let nonce = match unhex_checked(args[4]) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_ERROR nonce_shape", 2),
+    }
+    if nonce.len() != 12 { return ("BLOODLOCK_ERROR nonce_shape", 2) }
+    let entropy = match xrpl.seed_entropy(seed_text.trim()) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_ERROR seed_shape", 2),
+    }
+    if entropy.len() != 16 { return ("BLOODLOCK_ERROR seed_shape", 2) }
+    let address = xrpl.ed25519_address_from_entropy(entropy)
+    let key = match seed_key(capability, nonce) {
+        Option.Some(k) => k,
+        Option.None => return ("BLOODLOCK_ERROR derive", 2),
+    }
+    let sealed = match seal_entropy(key, nonce, str_bytes(address), entropy) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_ERROR seal", 2),
+    }
+    write_text(args[3], render_blob(address, nonce, sealed))?
+    ("BLOODLOCK locked account=${address}", 0)
+}
+
+priv fn cmd_unlock_try(args: Vec<str>) -> (str, u8)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let blob_text = read_or_empty(args[1])?
+    let blob = match parse_blob(blob_text) {
+        Option.Some(b) => b,
+        Option.None => return ("BLOODLOCK open=refused reason=bad_blob", 1),
+    }
+    let cap_text = read_or_empty(args[2])?
+    let capability = match unhex_checked(cap_text.trim()) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK open=refused reason=capability_shape", 1),
+    }
+    match unlock(blob, capability) {
+        Option.Some(_) => ("BLOODLOCK open=ok", 0),
+        Option.None => ("BLOODLOCK open=refused reason=tag_mismatch", 1),
+    }
+}
+
+priv fn cmd_prepare(args: Vec<str>) -> (str, u8)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let amount = match blood_covenant.parse_u64_strict(args[3]) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_ERROR amount", 2),
+    }
+    let sequence = match blood_covenant.parse_u64_strict(args[4]) {
+        Option.Some(v) => v.to_u32(),
+        Option.None => return ("BLOODLOCK_ERROR sequence", 2),
+    }
+    let fee = match blood_covenant.parse_u64_strict(args[5]) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_ERROR fee", 2),
+    }
+    let ledger = match blood_covenant.parse_u64_strict(args[6]) {
+        Option.Some(v) => v.to_u32(),
+        Option.None => return ("BLOODLOCK_ERROR ledger", 2),
+    }
+    let bag = match xrpl.bag_new("Payment") {
+        Option.Some(b) => b,
+        Option.None => return ("BLOODLOCK_ERROR prepare", 2),
+    }
+    let bag = match xrpl.bag_account_addr(bag, "Account", args[1]) {
+        Option.Some(b) => b,
+        Option.None => return ("BLOODLOCK_ERROR prepare", 2),
+    }
+    let bag = match xrpl.bag_account_addr(bag, "Destination", args[2]) {
+        Option.Some(b) => b,
+        Option.None => return ("BLOODLOCK_ERROR prepare", 2),
+    }
+    let bag = match xrpl.bag_amount_drops(bag, "Amount", amount) {
+        Option.Some(b) => b,
+        Option.None => return ("BLOODLOCK_ERROR prepare", 2),
+    }
+    let bag = match xrpl.bag_blob(bag, "SigningPubKey", []) {
+        Option.Some(b) => b,
+        Option.None => return ("BLOODLOCK_ERROR prepare", 2),
+    }
+    let cfg = xrpl.xrpl_testnet_config()
+    let inputs = xrpl.FillInputs {
+        sequence: sequence, open_fee_drops: fee,
+        reserve_inc_drops: cfg.reserve_increment_drops,
+        ledger_index: ledger, signers_count: 0,
+    }
+    let bag = match xrpl.autofill(bag, cfg, inputs, Option<u32>.None) {
+        Option.Some(b) => b,
+        Option.None => return ("BLOODLOCK_ERROR autofill", 2),
+    }
+    let blob = match xrpl.bag_serialize(bag) {
+        Option.Some(b) => b,
+        Option.None => return ("BLOODLOCK_ERROR serialize", 2),
+    }
+    write_text(args[7], "${hex_of(blob)}\n")?
+    ("BLOODLOCK prepared digest=${hex_of(blood_oath.digest_of(blob))}", 0)
+}
+
+// ---------------------------------------------------------------------
+// The judge commands. issue mints a ticket. sign is the one
+// gated operation: it is the only path in this package from a
+// held blob to a signature, and every check stands between the
+// request and the key.
+// ---------------------------------------------------------------------
+
+priv fn judge_capability(dir: str) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "${dir}/capability.txt"
+    if !file_exists(path) { return Option<Vec<u8>>.None }
+    let text = read_or_empty(path)?
+    let v = match unhex_checked(text.trim()) {
+        Option.Some(b) => b,
+        Option.None => return Option<Vec<u8>>.None,
+    }
+    if v.len() != 32 { return Option<Vec<u8>>.None }
+    Option<Vec<u8>>.Some(v)
+}
+
+priv fn cmd_issue(args: Vec<str>) -> (str, u8)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let dir = args[1]
+    let capability = match judge_capability(dir)? {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_REFUSED reason=capability_unavailable", 1),
+    }
+    let tx_text = read_or_empty(args[2])?
+    let tx = match unhex_checked(tx_text.trim()) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_ERROR bad_tx", 2),
+    }
+    let ttl = match blood_covenant.parse_u64_strict(args[3]) {
+        Option.Some(v) => v.to_i64(),
+        Option.None => return ("BLOODLOCK_ERROR ttl", 2),
+    }
+    let counter_path = "${dir}/counter.txt"
+    let counter_text = read_or_empty(counter_path)?
+    let current = match blood_covenant.parse_u64_strict(counter_text.trim()) {
+        Option.Some(v) => v,
+        Option.None => 0,
+    }
+    let next = current + 1
+    write_text(counter_path, "${next}\n")?
+    let digest = hex_of(blood_oath.digest_of(tx))
+    let expiry = now_secs() + ttl
+    let ticket = match mint_ticket(capability, digest, next, expiry) {
+        Option.Some(t) => t,
+        Option.None => return ("BLOODLOCK_ERROR mint", 2),
+    }
+    append_line("${dir}/issued.txt", ticket.challenge)?
+    write_text(args[4], render_ticket(ticket))?
+    ("BLOODLOCK ticket_issued challenge=${ticket.challenge} expiry=${expiry}", 0)
+}
+
+priv fn cmd_sign(args: Vec<str>) -> (str, u8)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let dir = args[1]
+    // The judge acts only with its capability in hand. Absent
+    // the capability file there is no judge, and no signature:
+    // this refusal is also the judge-not-running case.
+    let capability = match judge_capability(dir)? {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_REFUSED reason=capability_unavailable", 1),
+    }
+    let tx_hex = read_or_empty(args[3])?.trim()
+    let tx = match unhex_checked(tx_hex) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_REFUSED reason=bad_blob", 1),
+    }
+    // (a) The strict profile judges the blob's shape first.
+    let (ward_line, ward_code) = blood_ward.evaluate_strict(tx_hex, [])
+    if ward_code != 0 {
+        return ("BLOODLOCK_REFUSED reason=ward_blocked detail=${ward_line}", 1)
+    }
+    // (b) The mandate judges the transaction: Covenant's policy
+    // first (type, destination allowlist, per-transaction cap,
+    // fee cap, unsigned), then the judge's own account binding
+    // and daily cap.
+    let policy = read_or_empty("${dir}/policy.txt")?
+    let (cov_line, cov_code) = blood_covenant.run(policy, tx_hex)
+    if cov_code != 0 {
+        return ("BLOODLOCK_REFUSED reason=mandate_breach detail=${cov_line}", 1)
+    }
+    let conf_text = read_or_empty("${dir}/judge.conf")?
+    let conf_lines = conf_text.lines()
+    let conf_account = setting(conf_lines, "account")
+    let daily_cap = match blood_covenant.parse_u64_strict(setting(conf_lines, "daily_cap_drops")) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_ERROR judge_conf", 2),
+    }
+    if conf_account.len() == 0 { return ("BLOODLOCK_ERROR judge_conf", 2) }
+    let fields = match xrpl.decode_blob(tx) {
+        Option.Some(fs) => fs,
+        Option.None => return ("BLOODLOCK_REFUSED reason=bad_blob", 1),
+    }
+    let account = match tx_account(fields) {
+        Option.Some(a) => a,
+        Option.None => return ("BLOODLOCK_REFUSED reason=mandate_breach detail=no_account", 1),
+    }
+    if account != conf_account {
+        return ("BLOODLOCK_REFUSED reason=mandate_breach detail=account_mismatch", 1)
+    }
+    let amount = match tx_amount_drops(fields) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_REFUSED reason=mandate_breach detail=non_native_amount", 1),
+    }
+    let today = day_key()
+    let spend_text = read_or_empty("${dir}/spend.txt")?
+    let spent = spent_today(spend_text, today)
+    if spent + amount > daily_cap {
+        return ("BLOODLOCK_REFUSED reason=daily_cap spent=${spent} amount=${amount} cap=${daily_cap}", 1)
+    }
+    // (c) The ticket binds this transaction, this moment, this
+    // one use. MAC, digest, expiry, then the judge's own state:
+    // the challenge must stand issued and unburned.
+    let ticket_text = read_or_empty(args[4])?
+    let ticket = match parse_ticket(ticket_text) {
+        Option.Some(t) => t,
+        Option.None => return ("BLOODLOCK_REFUSED reason=ticket_shape", 1),
+    }
+    let verdict = verify_ticket(capability, ticket, tx, now_secs())
+    if verdict != "ok" {
+        return ("BLOODLOCK_REFUSED reason=${verdict}", 1)
+    }
+    let issued_text = read_or_empty("${dir}/issued.txt")?
+    if !line_present(issued_text, ticket.challenge) {
+        return ("BLOODLOCK_REFUSED reason=ticket_unknown", 1)
+    }
+    let burned_text = read_or_empty("${dir}/burned.txt")?
+    if line_present(burned_text, ticket.challenge) {
+        return ("BLOODLOCK_REFUSED reason=ticket_burned", 1)
+    }
+    // Pass. The key wakes in the judge's space alone, signs
+    // exactly this digest, and the ticket burns before the
+    // signed blob leaves. The entropy buffer the judge holds is
+    // overwritten before the command returns; the record states
+    // the limits of that wipe plainly.
+    let blob_text = read_or_empty(args[2])?
+    let blob = match parse_blob(blob_text) {
+        Option.Some(b) => b,
+        Option.None => return ("BLOODLOCK_REFUSED reason=bad_blob", 1),
+    }
+    let ent_vec = match unlock(blob, capability) {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_REFUSED reason=blob_open", 1),
+    }
+    if ent_vec.len() != 16 { return ("BLOODLOCK_REFUSED reason=blob_open", 1) }
+    if xrpl.ed25519_address_from_entropy(ent_vec) != conf_account {
+        return ("BLOODLOCK_REFUSED reason=blob_account", 1)
+    }
+    let ent: [u8; 16] = [0u8; 16]
+    let ei: u64 = 0
+    while ei < 16 {
+        ent[ei] = ent_vec[ei]
+        ei = ei + 1
+    }
+    let ent_in: Vec<u8> = []
+    let ej: u64 = 0
+    while ej < 16 {
+        ent_in.push(ent[ej])
+        ej = ej + 1
+    }
+    let signed = sign_blob(ent_in, tx)
+    std.mem.volatile_zero(mut ent)
+    let signed_blob = match signed {
+        Option.Some(v) => v,
+        Option.None => return ("BLOODLOCK_ERROR sign_failed", 2),
+    }
+    append_line("${dir}/burned.txt", ticket.challenge)?
+    append_line("${dir}/spend.txt", "${today} ${amount}")?
+    write_text(args[5], "${hex_of(signed_blob)}\n")?
+    ("BLOODLOCK signed txid=${hex_of(xrpl.tx_id(signed_blob))}", 0)
+}
+
+// ---------------------------------------------------------------------
+// The entry. Dispatch only: every command returns its line and
+// its exit code, and main prints the line.
+// ---------------------------------------------------------------------
+
+priv fn dispatch(args: Vec<str>) -> (str, u8)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if args.len() < 1 { return ("BLOODLOCK_ERROR usage", 2) }
+    let cmd = args[0]
+    if cmd == "lock" && args.len() == 5 {
+        cmd_lock(args)?
+    } else if cmd == "unlock-try" && args.len() == 3 {
+        cmd_unlock_try(args)?
+    } else if cmd == "prepare" && args.len() == 8 {
+        cmd_prepare(args)?
+    } else if cmd == "issue" && args.len() == 5 {
+        cmd_issue(args)?
+    } else if cmd == "sign" && args.len() == 6 {
+        cmd_sign(args)?
+    } else {
+        ("BLOODLOCK_ERROR usage", 2)
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let (line, code) = dispatch(args)?
+        std.sys.Stdio.write_out("${line}\n")?
+        code
+    }
+}
